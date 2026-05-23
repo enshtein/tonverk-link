@@ -18,8 +18,6 @@ tonverk-link
 ## Launchers
 
 - macOS: double-click [tonverk-link.command](./tonverk-link.command)
-- macOS image mount: double-click [mount-tonverk-image.command](./mount-tonverk-image.command)
-- macOS image unmount: double-click [unmount-tonverk-image.command](./unmount-tonverk-image.command)
 - Windows: double-click `tonverk-link.bat`
 - Linux terminal: run `./tonverk-link.sh`
 - Linux desktop environments: use `tonverk-link.desktop` as a starter template
