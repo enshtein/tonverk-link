@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import math
 import os
+import re
 import shutil
 import sys
 from string import ascii_uppercase
@@ -24,8 +25,14 @@ except ImportError:
 
 
 PROJECT_MARKERS = ("CURRENT", "IDENTITY")
-VALID_SORTS = {"index", "name", "kind", "size", "files", "sst", "modified"}
+VALID_SORTS = {"index", "name", "kind", "modified", "patterns", "samples", "songs", "pool"}
 VALID_FILTERS = {"all", "user", "factory"}
+PROJECT_KEY_RE = re.compile(rb"/project/data/([a-z_]+)/([0-9]{1,5})")
+ASSET_EXTENSIONS = (".wav", ".aif", ".aiff", ".flac", ".caf", ".m4a", ".eldrum")
+ASSET_PATH_RE = re.compile(
+    r"(?:/mnt/sdcard/)?(?:User|Elektron)/[A-Za-z0-9 _./()+,\-']+?(?:\.wav|\.aif|\.aiff|\.flac|\.caf|\.m4a|\.eldrum)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -40,10 +47,22 @@ class ProjectRecord:
     log_count: int
     manifest_count: int
     modified_ts: float
+    pattern_count: int
+    sample_count: int
+    song_count: int
+    sample_pool_bytes: int
 
     @property
     def modified_display(self) -> str:
         return datetime.fromtimestamp(self.modified_ts).strftime("%Y-%m-%d %H:%M")
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.name} {'🔒' if self.kind == 'factory' else ''}".rstrip()
+
+    @property
+    def sample_pool_display(self) -> str:
+        return human_bytes(self.sample_pool_bytes) if self.sample_pool_bytes else "—"
 
 
 @dataclass
@@ -128,6 +147,97 @@ def directory_stats(path: Path) -> tuple[int, int, int, int, int, float]:
             manifest_count += 1
 
     return size_bytes, file_count, sst_count, log_count, manifest_count, modified_ts
+
+
+def project_data_files(project_dir: Path) -> list[Path]:
+    return sorted(
+        path
+        for path in project_dir.iterdir()
+        if path.is_file() and (path.suffix.lower() in {".sst", ".log"} or path.name == "LOG")
+    )
+
+
+def build_asset_index(root: Path) -> dict[str, list[Path]]:
+    asset_index: dict[str, list[Path]] = {}
+    for base_name in ("User", "Elektron"):
+        base_path = root / base_name
+        if not base_path.is_dir():
+            continue
+        for path in base_path.rglob("*"):
+            if not path.is_file():
+                continue
+            if path.suffix.lower() not in ASSET_EXTENSIONS:
+                continue
+            asset_index.setdefault(path.name.casefold(), []).append(path)
+    return asset_index
+
+
+def normalize_project_asset_path(root: Path, candidate: str) -> Path | None:
+    cleaned = candidate.strip().rstrip(".")
+    for marker in ("/User/", "/Elektron/"):
+        index = cleaned.find(marker)
+        if index != -1:
+            relative = cleaned[index + 1 :]
+            return root / relative
+    if cleaned.startswith("/mnt/sdcard/"):
+        return root / cleaned.removeprefix("/mnt/sdcard/").lstrip("/")
+    return None
+
+
+def fuzzy_extract_asset_paths(blob: bytes, root: Path, asset_index: dict[str, list[Path]]) -> set[Path]:
+    found_paths: set[Path] = set()
+    start_markers = (b"/mnt/sdcard/", b"/User/", b"/Elektron/")
+
+    for marker in start_markers:
+        for match in re.finditer(re.escape(marker), blob):
+            window = blob[match.start() : min(len(blob), match.start() + 1500)]
+            squashed = "".join(chr(byte) for byte in window if 32 <= byte <= 126)
+
+            for asset_match in ASSET_PATH_RE.finditer(squashed):
+                normalized = normalize_project_asset_path(root, asset_match.group(0))
+                if normalized is not None and normalized.exists():
+                    found_paths.add(normalized)
+                    continue
+
+                candidate_name = Path(asset_match.group(0)).name.rstrip(". ").casefold()
+                matches = asset_index.get(candidate_name, [])
+                if len(matches) == 1:
+                    found_paths.add(matches[0])
+
+    return found_paths
+
+
+def extract_project_metrics(
+    project_dir: Path, root: Path, asset_index: dict[str, list[Path]]
+) -> tuple[int, int, int, int]:
+    family_ids: dict[str, set[int]] = {}
+    sample_paths: set[Path] = set()
+
+    for data_file in project_data_files(project_dir):
+        try:
+            blob = data_file.read_bytes()
+        except OSError:
+            continue
+
+        for match in PROJECT_KEY_RE.finditer(blob):
+            family = match.group(1).decode("utf-8", errors="ignore")
+            item_id = int(match.group(2).decode("ascii", errors="ignore"))
+            family_ids.setdefault(family, set()).add(item_id)
+
+        sample_paths.update(fuzzy_extract_asset_paths(blob, root, asset_index))
+
+    existing_sample_paths = {path for path in sample_paths if path.exists()}
+    sample_pool_bytes = 0
+    for sample_path in existing_sample_paths:
+        try:
+            sample_pool_bytes += sample_path.stat().st_size
+        except OSError:
+            continue
+
+    pattern_count = len(family_ids.get("patterns", set()))
+    song_count = len(family_ids.get("songs", set()))
+    sample_count = len(existing_sample_paths)
+    return pattern_count, sample_count, song_count, sample_pool_bytes
 
 
 def validate_sd_root(path: Path) -> list[str]:
@@ -240,12 +350,16 @@ def discover_sd_candidates() -> list[SDCandidate]:
 def scan_sd_root(root: Path) -> ScanReport:
     disk = shutil.disk_usage(root)
     projects: list[ProjectRecord] = []
+    asset_index = build_asset_index(root)
 
     for kind, project_dir in project_root_candidates(root):
         if not looks_like_project_dir(project_dir):
             continue
         size_bytes, file_count, sst_count, log_count, manifest_count, modified_ts = directory_stats(
             project_dir
+        )
+        pattern_count, sample_count, song_count, sample_pool_bytes = extract_project_metrics(
+            project_dir, root, asset_index
         )
         projects.append(
             ProjectRecord(
@@ -259,6 +373,10 @@ def scan_sd_root(root: Path) -> ScanReport:
                 log_count=log_count,
                 manifest_count=manifest_count,
                 modified_ts=modified_ts,
+                pattern_count=pattern_count,
+                sample_count=sample_count,
+                song_count=song_count,
+                sample_pool_bytes=sample_pool_bytes,
             )
         )
 
@@ -299,10 +417,10 @@ def render_project_detail(project: ProjectRecord) -> str:
             f"Type: {project.kind}",
             f"Path: {project.path}",
             f"Size: {human_bytes(project.size_bytes)}",
-            f"Files: {project.file_count}",
-            f"SST files: {project.sst_count}",
-            f"Log files: {project.log_count}",
-            f"Manifest files: {project.manifest_count}",
+            f"Patterns: {project.pattern_count}",
+            f"Samples: {project.sample_count}",
+            f"Songs: {project.song_count}",
+            f"Sample pool: {project.sample_pool_display}",
             f"Last modified: {project.modified_display}",
         ]
     )
@@ -313,10 +431,11 @@ def sort_projects(projects: Iterable[ProjectRecord], field: str, descending: boo
         "index": lambda project: project.index,
         "name": lambda project: project.name.casefold(),
         "kind": lambda project: (project.kind, project.name.casefold()),
-        "size": lambda project: project.size_bytes,
-        "files": lambda project: project.file_count,
-        "sst": lambda project: project.sst_count,
         "modified": lambda project: project.modified_ts,
+        "patterns": lambda project: project.pattern_count,
+        "samples": lambda project: project.sample_count,
+        "songs": lambda project: project.song_count,
+        "pool": lambda project: project.sample_pool_bytes,
     }
     return sorted(projects, key=key_map[field], reverse=descending)
 
@@ -344,15 +463,15 @@ def render_table(
     end = start + page_size
     rows = projects[start:end]
 
-    headers = ["#", "Type", "Project", "Size", "Files", "SST", "Updated"]
+    headers = ["#", "Project", "Patterns", "Samples", "Songs", "Pool", "Updated"]
     body = [
         [
             str(project.index),
-            project.kind,
-            project.name,
-            human_bytes(project.size_bytes),
-            str(project.file_count),
-            str(project.sst_count),
+            project.display_name,
+            str(project.pattern_count),
+            str(project.sample_count),
+            str(project.song_count),
+            project.sample_pool_display,
             project.modified_display,
         ]
         for project in rows
@@ -397,7 +516,7 @@ def run_plain_interactive(report: ScanReport) -> int:
     print(
         "\nCommands:\n"
         "  summary, list, next, prev, page <n>, pagesize <n>\n"
-        "  sort <index|name|kind|size|files|sst|modified> [asc|desc]\n"
+        "  sort <index|name|kind|modified|patterns|samples|songs|pool> [asc|desc]\n"
         "  filter <all|user|factory>\n"
         "  show <project-index>\n"
         "  rescan\n"
@@ -561,7 +680,10 @@ if TEXTUAL_AVAILABLE:
             Binding("u", "filter_user", "User"),
             Binding("f", "filter_factory", "Factory"),
             Binding("n", "sort_name", "Name"),
-            Binding("s", "sort_size", "Size"),
+            Binding("p", "sort_patterns", "Patterns"),
+            Binding("s", "sort_samples", "Samples"),
+            Binding("g", "sort_songs", "Songs"),
+            Binding("o", "sort_pool", "Pool"),
             Binding("m", "sort_modified", "Modified"),
             Binding("k", "sort_kind", "Type"),
             Binding("t", "toggle_sort_direction", "Asc/Desc"),
@@ -616,7 +738,7 @@ if TEXTUAL_AVAILABLE:
             table = self.query_one("#projects", DataTable)
             table.cursor_type = "row"
             table.zebra_stripes = True
-            table.add_columns("#", "Type", "Project", "Size", "Files", "SST", "Updated")
+            table.add_columns("#", "Project", "Patterns", "Samples", "Songs", "Pool", "Updated")
 
             if self.root is not None:
                 self.try_activate_root(self.root)
@@ -687,11 +809,11 @@ if TEXTUAL_AVAILABLE:
             for project in self.visible_projects:
                 table.add_row(
                     str(project.index),
-                    project.kind,
-                    project.name,
-                    human_bytes(project.size_bytes),
-                    str(project.file_count),
-                    str(project.sst_count),
+                    project.display_name,
+                    str(project.pattern_count),
+                    str(project.sample_count),
+                    str(project.song_count),
+                    project.sample_pool_display,
                     project.modified_display,
                 )
 
@@ -717,7 +839,7 @@ if TEXTUAL_AVAILABLE:
                     "Keys:\n"
                     "  Up/Down: move selection\n"
                     "  u/f/a: filter user/factory/all\n"
-                    "  n/s/m/k: sort by name/size/modified/type\n"
+                    "  n/p/s/g/o/m/k: sort by name/patterns/samples/songs/pool/modified/type\n"
                     "  t: toggle sort direction\n"
                     "  r: rescan SD card\n"
                     "  Enter: next project screen placeholder\n"
@@ -779,8 +901,17 @@ if TEXTUAL_AVAILABLE:
         def action_sort_name(self) -> None:
             self.apply_sort("name")
 
-        def action_sort_size(self) -> None:
-            self.apply_sort("size")
+        def action_sort_patterns(self) -> None:
+            self.apply_sort("patterns")
+
+        def action_sort_samples(self) -> None:
+            self.apply_sort("samples")
+
+        def action_sort_songs(self) -> None:
+            self.apply_sort("songs")
+
+        def action_sort_pool(self) -> None:
+            self.apply_sort("pool")
 
         def action_sort_modified(self) -> None:
             self.apply_sort("modified")
