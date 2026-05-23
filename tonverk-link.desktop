@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=tonverk-link
+Comment=Browse Elektron Tonverk SD card projects
+Exec=sh -c 'cd "/path/to/tonverk-link" && ./tonverk-link.sh'
+Terminal=true
+Categories=AudioVideo;Audio;Utility;
